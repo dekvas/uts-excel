@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         UTS — Автоназначение тестов из Excel
 // @namespace    https://uts.local/batch-assign
-// @version      2.15.0
+// @version      2.16.0
 // @updateURL    https://raw.githubusercontent.com/dekvas/uts-excel/main/uts-batch-assign.user.js
 // @downloadURL  https://raw.githubusercontent.com/dekvas/uts-excel/main/uts-batch-assign.user.js
 // @homepageURL  https://github.com/dekvas/uts-excel
@@ -2468,8 +2468,9 @@
         );
     }
 
-    async function fillRequireDeviceField(modal, cfg, guard) {
-        if (!cfg.requireDevice) return;
+    async function fillRequireDeviceField(modal, cfg, guard, both = false) {
+        if (!cfg.requireDevice && !both) return;
+        const target = String(cfg.requireDevice);
         guard();
         const header = Array.from(modal.querySelectorAll('.ant-collapse-header')).find((h) =>
             /ограничения/i.test(h.textContent)
@@ -2480,8 +2481,13 @@
             return s && isElementVisible(s) && s;
         }, 'Не найдено ограничение «Только зарегистрированные компьютеры».');
         guard();
-        if (sw.getAttribute('aria-checked') === 'false' && !sw.disabled) sw.click();
-        await until(() => sw.getAttribute('aria-checked') === 'true', 'Не удалось включить ограничение компьютеров.');
+        const value = sw.getAttribute('aria-checked');
+        if (value === target) return;
+        insist(['true', 'false'].includes(value) && !sw.disabled && sw.getAttribute('aria-disabled') !== 'true',
+            'Нельзя изменить ограничение компьютеров. Проверьте форму UTS.');
+        sw.click();
+        await until(() => modal.querySelector('#requireDevice')?.getAttribute('aria-checked') === target, 'UTS не подтвердил переключение компьютеров.');
+        await sleep(150);
     }
 
     function findModalSubmitButton(modal, re) {
@@ -3196,7 +3202,15 @@
                 'Проверьте имя получателя и название. Ожидалось личное назначение.',
                 6000
             );
-            if (sameDates()) return advanceRescheduleQueue(q, true);
+            const applyDevice = q.move === true && q.applyDevice === true;
+            insist(!applyDevice || typeof cfg.requireDevice === 'boolean', 'Выберите режим компьютеров заново.');
+            const deviceOK = () => {
+                if (!applyDevice) return true;
+                const value = descriptionValue('Компьютеры');
+                return cfg.requireDevice ? /^только зарегистрированные/i.test(value) :
+                    !value || /^(любые|все|без ограничений)/i.test(value);
+            };
+            if (sameDates() && deviceOK()) return advanceRescheduleQueue(q, true);
             insist(
                 !isAnyAntModalVisible() &&
                     descriptionValue('Сроки').endsWith(item.deadline) &&
@@ -3233,8 +3247,11 @@
                 'Другой срок в форме. Проверьте назначение.'
             );
             await fillDateRangeField(modal, cfg, guard);
+            if (applyDevice) await fillRequireDeviceField(modal, cfg, guard, true);
             guard();
             verifyDates(modal, cfg);
+            if (applyDevice) insist(modal.querySelector('#requireDevice')?.getAttribute('aria-checked') === String(cfg.requireDevice),
+                'Режим компьютеров изменился. Проверьте форму.');
             checkFormErrors(modal);
             const openedAt = Date.now();
             let closedAt = 0,
@@ -3250,12 +3267,12 @@
                     return;
                 }
                 if (!closedAt) closedAt = Date.now();
-                if (identity() && sameDates() && !isAnyAntModalVisible()) return advanceRescheduleQueue(q, true);
+                if (identity() && sameDates() && deviceOK() && !isAnyAntModalVisible()) return advanceRescheduleQueue(q, true);
                 if (Date.now() - closedAt > 5000) {
                     clearRescheduleWatchTimer();
                     setPanelCollapsed(document.getElementById(PANEL_ID), false, false);
                     setPanelStatus(
-                        'Новые даты не подтверждены в карточке. Проверьте результат или пропустите шаг.',
+                        'Изменения не подтверждены в карточке. Проверьте результат или пропустите шаг.',
                         true
                     );
                 }
@@ -4738,11 +4755,10 @@
 
     const REPO_URL = 'https://github.com/dekvas/uts-excel';
     const INSTALL_URL = 'https://raw.githubusercontent.com/dekvas/uts-excel/main/uts-batch-assign.user.js';
-    const RELEASE = (typeof GM_info !== 'undefined' && GM_info.script?.version) || '2.15.0';
+    const RELEASE = (typeof GM_info !== 'undefined' && GM_info.script?.version) || '2.16.0';
     const NEWS = [
-        'Словарь запоминает общие дисциплины сразу для всех специальностей отделения. Профильные варианты сохраняются отдельно.',
-        'В словаре можно закрепить выбор и посмотреть предыдущие варианты.',
-        'Напоминание об обновлении банка появляется через 14 дней. В переносе времени упрощён выбор интервала.',
+        'В «Переносе времени» включена галочка «Только зарегистрированные компьютеры». Снимите её, чтобы отключить требование у выбранных тестов.',
+        'Ограничение применяется и при совпадении сроков. Перенос пропусков из транскрипта работает как раньше.',
     ];
     const SEEN_VERSION = 'uts_last_news_v1';
     function compareVersions(a, b) {
@@ -5013,7 +5029,7 @@
                 ...DEFAULT_CFG,
                 ...draft.dates,
                 useToday: false,
-                requireDevice: false,
+                requireDevice: draft.device,
                 autoConfirm: draft.auto,
             };
             const reason = validateWindowCfg(cfg, true);
@@ -5021,11 +5037,11 @@
             const { startStr, endStr } = resolveWindowStrings(cfg);
             const selected = view.rows.filter((r) => !r.reason && draft.selected.has(JSON.stringify(r)));
             insist(selected.length && selected.length === draft.selected.size, 'Проверьте выбранные строки.');
-            const items = selected.filter((r) => r.start !== startStr || r.deadline !== endStr);
-            insist(items.length, 'У всех выбранных назначений уже стоят эти даты.');
+            const items = selected;
             const message = [
                 view.ctx.studentName + ' · ' + view.ctx.groupName,
-                'Новый интервал для ' + items.length + ' назначений',
+                'Выбрано тестов · ' + items.length,
+                '«Только зарегистрированные компьютеры» — ' + (cfg.requireDevice ? 'включить' : 'ВЫКЛЮЧИТЬ') + ' для всех выбранных тестов, даже если сроки совпадают.',
                 'Открытие ' + startStr + ' → дедлайн ' + endStr,
                 ...items.map(
                     (r, i) =>
@@ -5051,6 +5067,7 @@
             const q = {
                 id: revision(),
                 move: true,
+                applyDevice: true,
                 studentName: view.ctx.studentName,
                 groupName: view.ctx.groupName,
                 studentUrl: safeRoute(location.href, true),
@@ -5079,6 +5096,7 @@
                 selected: new Set(),
                 query: '',
                 auto: true,
+                device: true,
                 dates: {
                     startDate: current.startIso || getTodayIsoDate(),
                     endDate: current.endIso || getTodayIsoDate(),
@@ -5147,6 +5165,8 @@
                     )
                     .join('') +
                 '</div>' +
+                '<div><label><input type="checkbox" data-move-device ' + (d.device ? 'checked' : '') +
+                '> Только зарегистрированные компьютеры</label><div class="ub-muted" data-device-note></div></div>' +
                 '<label><input type="checkbox" data-move-auto ' +
                 (d.auto ? 'checked' : '') +
                 '> Автосохранение после одного подтверждения списка</label></div>' +
@@ -5173,13 +5193,17 @@
                 { startStr, endStr } = resolveWindowStrings(dates);
             const reason = validateWindowCfg(dates, true);
             const picked = rows.filter((r, i) => d.selected.has(ids[i]));
-            const count = picked.filter((r) => r.start !== startStr || r.deadline !== endStr).length;
+            const count = picked.length;
+            const hint = get('[data-device-note]');
+            hint.textContent = d.device ? 'Включить для всех выбранных тестов, даже при тех же датах.' :
+                'Отключить для всех выбранных тестов, даже при тех же датах. Другие ограничения сохранятся.';
+            hint.style.color = d.device ? '' : '#994000';
             const hidden = picked.length - list.querySelectorAll('[data-move-item]:checked').length;
             get('[data-move-count]').textContent =
                 'Выбрано ' + picked.length + (hidden ? ' · вне поиска ' + hidden : '');
             get('[data-move-note]').textContent =
                 reason ||
-                (count < picked.length ? 'Без изменений · ' + (picked.length - count) : startStr + ' → ' + endStr);
+                (startStr + ' → ' + endStr + (d.device ? ' · Только зарегистрированные ПК' : ' · Снять требование регистрации ПК'));
             run.disabled = !!reason || !count || busy();
             run.textContent = (d.auto ? 'Перенести' : 'Начать перенос') + ' · ' + count;
         };
@@ -5242,6 +5266,10 @@
                 d.dates[el.dataset.moveDate] = el.value;
                 update();
             };
+        get('[data-move-device]').onchange = (e) => {
+            d.device = e.target.checked;
+            update();
+        };
         get('[data-move-auto]').onchange = (e) => {
             d.auto = e.target.checked;
             update();
@@ -5272,6 +5300,7 @@
             <strong>Перенос дат · ${job.currentIdx + 1} из ${job.items.length}</strong>
             <div>${html(job.studentName)} · ${html(job.groupName)}</div>
             <b>${html(item.title)}</b><progress style="width:100%" max="${job.items.length}" value="${job.currentIdx}"></progress>${item.start ? '<div class=ub-muted>Было · ' + html(item.start) + ' — ' + html(item.deadline) + '</div>' : ''}<div>Новые сроки · ${html(startStr)} — ${html(endStr)}</div>
+            ${job.applyDevice ? '<div>Только зарегистрированные компьютеры — ' + (job.cfg.requireDevice ? 'включить' : 'выключить') + '</div>' : ''}
             <div>Сохранено ${job.saved} · Пропущено ${job.skipped} · ${job.cfg.autoConfirm ? 'Автосохранение' : 'Проверьте форму и сохраните в UTS'}</div>
             <div class="ub-row">${button('job-retry', 'Проверить снова')}${button('job-skip', 'Пропустить')}
                 ${button('job-cancel', 'Завершить перенос', 'ub-btn-danger')}</div></div>`;
@@ -6838,7 +6867,7 @@
             <div class="ub-muted">Общие, открытые и групповые тесты не влияют на галочки, предупреждения и готовность листа.</div>
             ${check('autoFindStudent', 'Искать студента при загрузке файла и смене листа')}
             ${check('requireDevice', 'Включать «Только зарегистрированные компьютеры»')}
-            <div class="ub-muted">Только для новых назначений. Перенос времени сохраняет прежние ограничения.</div>
+            <div class="ub-muted">Только для новых назначений. В «Переносе времени» есть отдельная галочка.</div>
             <div class="ub-danger-row">${check('autoConfirm', 'Автоматически нажимать «Назначить» и «Сохранить»')}
               <div class="ub-muted">Для вкладки «Назначение». На вкладке «Перенос времени» автосохранение включается отдельно.</div></div>
           </div>
